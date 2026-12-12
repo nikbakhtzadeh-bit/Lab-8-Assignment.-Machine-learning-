@@ -1,0 +1,743 @@
+---
+title: "Machine Learning Lab"
+subtitle: "Predicting Reported Violent Crime Rates Across U.S. Communities"
+author: "Marjan Nikbakhtzadeh"
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    code-fold: show
+    code-tools: true
+    embed-resources: true
+    theme: cosmo
+execute:
+  echo: true
+  warning: false
+  message: false
+  fig-width: 8
+  fig-height: 4.4
+---
+
+## Purpose
+
+The purpose of this lab is to compare three machine learning models for predicting reported
+violent crime rates across U.S. communities.
+
+The outcome variable is ViolentCrimesPerPop, which measures the reported violent crime rate
+per capita on UCI's published 0–1 scale.
+
+The three models evaluated in this lab are:
+
+1. Ordinary Least Squares (OLS) regression.
+2. Lasso regression.
+3. Random Forest regression.
+
+The objectives are to:
+
+1. Import and prepare the Communities and Crime dataset.
+2. Split the data into training and testing partitions while keeping communities from the same state together.
+3. Apply a shared preprocessing recipe.
+4. Compare the models using five-fold grouped cross-validation.
+5. Evaluate the final models using test RMSE and MAE.
+6. Identify the three most important predictors in the final random forest model.
+   
+## 1. Load packages and prepare the data
+
+```{r}
+#| label: load-packages
+
+library(tidymodels)
+library(tibble)
+library(readr)
+library(dplyr)
+library(glmnet)
+library(ranger)
+library(tidyr)
+library(gt)
+
+tidymodels_prefer()
+theme_set(theme_minimal(base_size = 12))
+```
+
+### Import the Communities and Crime dataset
+```{r}
+#| label: import-data
+
+metadata <- read_lines("data/communities.names")
+
+attribute_lines <- grep(
+  "^@attribute[[:space:]]+",
+  trimws(metadata),
+  value = TRUE
+)
+
+column_names <- vapply(
+  strsplit(attribute_lines, "[[:space:]]+"),
+  function(fields) fields[2],
+  character(1)
+)
+
+raw <- read_csv(
+  "data/communities.data",
+  col_names = column_names,
+  na = "?",
+  col_types = cols(
+    .default = col_double(),
+    communityname = col_character()
+  ),
+  show_col_types = FALSE
+)
+
+stopifnot(
+  nrow(raw) == 1994,
+  ncol(raw) == 128,
+  nrow(problems(raw)) == 0
+)
+
+communities <- raw |>
+  select(
+    state,
+    ViolentCrimesPerPop,
+    population:PctSameState85,
+    LandArea,
+    PopDens,
+    PctUsePubTrans
+  )
+
+stopifnot(
+  !anyNA(communities$state),
+  !anyNA(communities$ViolentCrimesPerPop)
+)
+```
+```{r}
+#| label: initial-inspection
+
+dim(communities)
+glimpse(communities)
+n_distinct(communities$state)
+```
+
+```{r}
+#| label: check-state-column
+
+names(communities)
+"state" %in% names(communities)
+head(communities$state)
+```
+
+## 2. Split and explore the data
+
+We allocate approximately 75% of communities to the training set and reserve the remaining
+communities for final testing.
+
+Importantly, we use grouped splitting by state so that communities from the same state are not distributed across both training and testing sets.
+
+This helps evaluate how well the models generalize to communities from states not represented in the training data.
+
+```{r}
+#| label: split-data
+
+set.seed(9041)
+
+crime_split <- group_initial_split(
+  communities,
+  group = state,
+  prop = 0.75
+)
+
+train <- training(crime_split)
+test <- testing(crime_split)
+```
+
+```{r}
+#| label: split-summary
+
+split_summary <- tibble(
+  Partition = c("Training", "Test"),
+  Communities = c(nrow(train), nrow(test)),
+  States = c(n_distinct(train$state), n_distinct(test$state))
+)
+
+split_summary
+```
+
+```{r}
+#| label: state-overlap
+
+shared_states <- intersect(
+  unique(train$state),
+  unique(test$state)
+)
+
+length(shared_states)
+```
+
+### Descriptive statistics
+
+We first examine the distribution of the outcome variable and the characteristics of the training sample. Descriptive statistics help us understand the variation in violent crime rates across communities.
+```{r}
+#| label: descriptives
+
+train |>
+  summarise(
+    n = n(),
+    mean_crime = mean(ViolentCrimesPerPop),
+    sd_crime = sd(ViolentCrimesPerPop),
+    median_crime = median(ViolentCrimesPerPop),
+    min_crime = min(ViolentCrimesPerPop),
+    max_crime = max(ViolentCrimesPerPop)
+  ) |>
+  gt() |>
+  fmt_number(
+    columns = c(mean_crime, sd_crime, median_crime,
+                min_crime, max_crime),
+    decimals = 3
+  ) |>
+  cols_label(
+    n = "Communities",
+    mean_crime = "Mean crime rate",
+    sd_crime = "Standard deviation",
+    median_crime = "Median crime rate",
+    min_crime = "Minimum",
+    max_crime = "Maximum"
+  )
+```  
+
+### Distribution of violent crime rates
+
+The following histogram illustrates the distribution of reported violent crime rates in the training sample.
+
+```{r}
+#| label: explore-crime
+#| fig-alt: "Histogram showing the distribution of violent crime rates across training communities."
+
+ggplot(train, aes(x = ViolentCrimesPerPop)) +
+  geom_histogram(
+    bins = 30,
+    fill = "steelblue",
+    colour = "white"
+  ) +
+  labs(
+    title = "Distribution of Violent Crime Rates",
+    x = "Violent crimes per capita (0–1 scale)",
+    y = "Number of communities"
+  )
+```
+
+The histogram illustrates the distribution of reported violent crime rates across communities in the training sample. The outcome variable shows variation across communities, providing an initial overview of the values that the models will be trained to predict. The model comparison will assess how accurately the predictors work together to estimate violent crime rates in previously unseen communities.
+
+## 3. Specify the competing models
+
+### Prepare the predictors
+
+The preprocessing recipe prepares the predictors for model fitting. The state variable is retained as an identifier and excluded from the predictors. Missing numeric predictor values are imputed using the median, zero-variance predictors and linear combinations are removed, and the remaining numeric predictors are normalized.
+
+By including preprocessing in each workflow, the recipe is estimated separately within each cross-validation analysis fold and then applied to its corresponding assessment fold. For the final model, preprocessing is estimated using the full training dataset.
+
+Normalization is particularly important for lasso regression because the penalty can be affected by differences in predictor scales. We therefore disable additional standardization in the glmnet engine.
+
+```{r}
+#| label: recipe
+
+crime_recipe <- recipe(
+  ViolentCrimesPerPop ~ .,
+  data = train
+) |>
+  update_role(state, new_role = "id") |>
+  step_impute_median(all_numeric_predictors()) |>
+  step_zv(all_numeric_predictors()) |>
+  step_lincomb(all_numeric_predictors()) |>
+  step_normalize(all_numeric_predictors())
+```
+### Specify model workflows
+
+We compare three regression models to predict reported violent crime rates across U.S. communities: Ordinary Least Squares (OLS), Lasso regression, and Random Forest regression.
+
+OLS serves as a baseline linear model without regularization. Lasso adds an absolute-coefficient penalty that can shrink some predictor coefficients to exactly zero, helping with variable selection. Random Forest combines multiple regression trees to capture potentially nonlinear relationships and interactions among predictors.
+
+For Lasso, we tune the penalty parameter ($\lambda$) while fixing the mixture parameter at 1. For Random Forest, we tune `mtry` (the number of predictors considered at each split) and `min_n` (the minimum number of observations required in a node to attempt a split). The Random Forest model is fitted using 500 trees in all tuning configurations.
+
+```{r}
+#| label: workflows
+
+ols_spec <- linear_reg() |>
+  set_engine("lm")
+
+lasso_spec <- linear_reg(
+  penalty = tune(),
+  mixture = 1
+) |>
+  set_engine("glmnet", standardize = FALSE)
+
+forest_spec <- rand_forest(
+  trees = 500,
+  mtry = tune(),
+  min_n = tune()
+) |>
+  set_mode("regression") |>
+  set_engine("ranger", seed = 9041)
+
+base_workflow <- workflow() |>
+  add_recipe(crime_recipe)
+
+ols_wf <- base_workflow |>
+  add_model(ols_spec)
+
+lasso_wf <- base_workflow |>
+  add_model(lasso_spec)
+
+forest_wf <- base_workflow |>
+  add_model(forest_spec)
+```
+
+## 4. Compare the models using cross-validation
+
+### Set up the folds and performance measures
+
+We use five-fold grouped cross-validation to evaluate model performance. Communities from the same state are kept together within a fold, so the models are evaluated on communities from states not represented in the corresponding analysis data.
+
+The same five folds are used for all three models. Root mean squared error (RMSE) is the primary performance measure; lower values indicate more accurate predictions.
+
+```{r}
+#| label: folds
+
+set.seed(9041)
+
+folds <- group_vfold_cv(
+  train,
+  group = state,
+  v = 5,
+  balance = "observations"
+)
+
+cv_metrics <- metric_set(rmse)
+
+ols_cv <- fit_resamples(
+  ols_wf,
+  resamples = folds,
+  metrics = cv_metrics
+)
+```
+
+### Tune the Lasso model
+
+We evaluate 20 candidate values for the Lasso penalty, spaced evenly on a base-10 logarithmic scale. The penalty that produces the lowest mean assessment-fold RMSE is selected for the final model.
+
+```{r}
+#| label: tune-lasso
+
+lasso_grid <- tibble(
+  penalty = 10^seq(-5, 0, length.out = 20)
+)
+
+set.seed(9041)
+
+lasso_cv <- tune_grid(
+  lasso_wf,
+  resamples = folds,
+  grid = lasso_grid,
+  metrics = cv_metrics
+)
+
+best_lasso <- select_best(
+  lasso_cv,
+  metric = "rmse"
+)
+
+best_lasso
+```
+
+### 3. Visualize Lasso tuning results
+
+```{r}
+#| label: lasso-penalty-plot
+#| fig-alt: "Mean five-fold cross-validation RMSE across the candidate Lasso penalty values, with the selected penalty marked."
+
+collect_metrics(lasso_cv) |>
+  filter(.metric == "rmse") |>
+  ggplot(aes(x = penalty, y = mean)) +
+  geom_line() +
+  geom_point() +
+  geom_vline(
+    xintercept = best_lasso$penalty,
+    linetype = "dashed"
+  ) +
+  scale_x_log10() +
+  labs(
+    title = "Lasso Tuning Results",
+    x = "Penalty",
+    y = "Mean cross-validated RMSE"
+  )
+```
+
+The dashed line indicates the selected penalty value, which achieved the lowest mean cross-validated RMSE among the values evaluated.
+
+### Tune the random forest
+
+We tune the Random Forest model using six combinations of `mtry` and `min_n`. The `mtry` parameter controls the number of predictors considered at each split, while `min_n` specifies the minimum number of observations required in a node to attempt a split. We use 500 trees for every configuration.
+
+```{r}
+#| label: tune-forest
+
+forest_grid <- tidyr::crossing(
+  mtry = c(10L, 30L, 50L),
+  min_n = c(5L, 20L)
+)
+
+set.seed(9041)
+
+forest_cv <- tune_grid(
+  forest_wf,
+  resamples = folds,
+  grid = forest_grid,
+  metrics = cv_metrics
+)
+
+best_forest <- select_best(
+  forest_cv,
+  metric = "rmse"
+)
+
+show_best(
+  forest_cv,
+  metric = "rmse",
+  n = 6
+)
+```
+
+### Compare the selected configurations
+
+```{r}
+#| label: cv-comparison
+
+cv_summary <- bind_rows(
+  collect_metrics(ols_cv) |>
+    mutate(
+      model = "OLS",
+      settings = "No tuned settings"
+    ),
+
+  collect_metrics(lasso_cv) |>
+    filter(.config == best_lasso$.config) |>
+    mutate(
+      model = "Lasso",
+      settings = sprintf("Penalty = %.4g", penalty)
+    ),
+
+  collect_metrics(forest_cv) |>
+    filter(.config == best_forest$.config) |>
+    mutate(
+      model = "Random Forest",
+      settings = sprintf(
+        "mtry = %d, min_n = %d",
+        mtry,
+        min_n
+      )
+    )
+) |>
+  filter(.metric == "rmse") |>
+  mutate(
+    model = factor(
+      model,
+      levels = c("OLS", "Lasso", "Random Forest")
+    )
+  ) |>
+  arrange(mean)
+
+cv_summary |>
+  select(model, settings, mean, std_err) |>
+  gt() |>
+  fmt_number(
+    columns = c(mean, std_err),
+    decimals = 3
+  ) |>
+  cols_label(
+    model = "Model",
+    settings = "Selected settings",
+    mean = "Mean CV RMSE",
+    std_err = "Standard error"
+  )
+```
+
+The model with the lowest mean five-fold cross-validated RMSE is **`r as.character(cv_summary$model[1])`**, with an RMSE of **`r sprintf("%.3f", cv_summary$mean[1])`**. This model provides the best average predictive performance among the three models during grouped cross-validation. We carry its selected configuration forward to the final evaluation on the held-out test set.
+
+## 5. Evaluate predictions on the test communities
+
+The `last_fit()` function fits each finalized workflow using the full training dataset and evaluates its predictive performance on the held-out test dataset. We retain the Lasso penalty and Random Forest settings selected during grouped cross-validation.
+
+For the final Random Forest model, we also calculate permutation importance to identify the predictors that contribute most to predictive performance.
+
+
+```{r}
+#| label: final-evaluation
+
+# Finalize the Lasso model using the selected penalty
+final_lasso_wf <- finalize_workflow(
+  lasso_wf,
+  best_lasso
+)
+
+# Finalize the Random Forest with permutation importance
+final_forest_wf <- workflow() |>
+  add_recipe(crime_recipe) |>
+  add_model(
+    rand_forest(
+      trees = 500,
+      mtry = best_forest$mtry,
+      min_n = best_forest$min_n
+    ) |>
+      set_mode("regression") |>
+      set_engine(
+        "ranger",
+        seed = 9041,
+        importance = "permutation"
+      )
+  )
+
+# Collect the three final models
+final_workflows <- list(
+  OLS = ols_wf,
+  Lasso = final_lasso_wf,
+  `Random Forest` = final_forest_wf
+)
+
+# Evaluate all models on the held-out test set
+test_metrics <- metric_set(rmse, mae, rsq_trad)
+
+test_fits <- purrr::map(
+  final_workflows,
+  last_fit,
+  split = crime_split,
+  metrics = test_metrics
+)
+
+# Collect test performance metrics
+test_summary <- test_fits |>
+  purrr::map(collect_metrics) |>
+  purrr::list_rbind(names_to = "model") |>
+  select(model, .metric, .estimate) |>
+  tidyr::pivot_wider(
+    names_from = .metric,
+    values_from = .estimate
+  )
+
+# Display the results
+test_summary |>
+  gt() |>
+  fmt_number(
+    columns = c(rmse, mae, rsq_trad),
+    decimals = 3
+  ) |>
+  cols_label(
+    model = "Model",
+    rmse = "Test RMSE",
+    mae = "Test MAE",
+    rsq_trad = "Test R²"
+  )
+```
+
+```{r}
+#| label: final-comparison
+
+final_comparison <- cv_summary |>
+  mutate(model = as.character(model)) |>
+  select(model, settings, mean) |>
+  rename(cv_rmse = mean) |>
+  left_join(
+    test_summary,
+    by = "model"
+  ) |>
+  arrange(cv_rmse)
+
+final_comparison |>
+  select(model, settings, cv_rmse, rmse, mae) |>
+  gt() |>
+  fmt_number(
+    columns = c(cv_rmse, rmse, mae),
+    decimals = 3
+  ) |>
+  cols_label(
+    model = "Model",
+    settings = "Selected settings",
+    cv_rmse = "Mean CV RMSE",
+    rmse = "Test RMSE",
+    mae = "Test MAE"
+  )
+```
+
+
+```{r}
+#| label: predictions
+#| fig-alt: "Observed versus predicted violent crime rates in the test communities, with separate panels for OLS, Lasso, and Random Forest."
+
+test_fits |>
+  purrr::map(collect_predictions) |>
+  purrr::list_rbind(names_to = "model") |>
+  ggplot(
+    aes(
+      x = .pred,
+      y = ViolentCrimesPerPop
+    )
+  ) +
+  geom_abline(
+    slope = 1,
+    intercept = 0,
+    linetype = "dashed",
+    colour = "grey50"
+  ) +
+  geom_point(
+    colour = "#4F2683",
+    size = 2,
+    alpha = 0.7
+  ) +
+  facet_wrap(~ model) +
+  coord_equal() +
+  labs(
+    title = "Observed versus Predicted Violent Crime Rates",
+    x = "Predicted violent crime rate",
+    y = "Observed violent crime rate"
+  )
+```
+
+Points above the diagonal represent underpredictions, whereas points below the diagonal represent overpredictions. Comparing the three panels helps identify differences in predictive accuracy and systematic errors across the range of violent crime rates.
+
+## 6. Interpret the fitted models
+
+### Coefficients of the selected linear model
+
+```{r}
+#| label: lasso-coefficients
+
+lasso_coefficients <- test_fits[["Lasso"]] |>
+  extract_workflow() |>
+  extract_fit_parsnip() |>
+  tidy()
+
+lasso_coefficients |>
+  select(term, estimate) |>
+  arrange(desc(abs(estimate))) |>
+  gt() |>
+  fmt_number(
+    columns = estimate,
+    decimals = 4
+  ) |>
+  cols_label(
+    term = "Predictor",
+    estimate = "Lasso coefficient"
+  )
+```
+
+The table presents the estimated coefficients of the selected Lasso model. Because the numeric predictors were standardized during preprocessing, their coefficients represent changes in the predicted violent crime rate associated with a one-standard-deviation increase in the corresponding predictor, holding the other predictors constant. Predictors with coefficients shrunk to zero were excluded from the model by the Lasso penalty.
+These coefficients describe predictive associations rather than causal effects.
+
+### Permutation importance from the random forest
+
+Out-of-bag observations are training observations omitted from a given tree's bootstrap sample. Permutation importance measures how much prediction error increases when the values of a predictor column are shuffled for out-of-bag observations. Larger values indicate greater reliance on that column in this fitted forest. Related predictors can share predictive information, and each type indicator is evaluated separately.
+
+
+```{r}
+#| label: importance
+#| fig-alt: "Horizontal bar chart ranking the predictors by their permutation importance in the final random forest model."
+
+# Extract the fitted Random Forest model
+forest_engine <- test_fits[["Random Forest"]] |>
+  extract_workflow() |>
+  extract_fit_engine()
+
+# Extract permutation importance scores
+importance <- tibble::tibble(
+  predictor = names(forest_engine$variable.importance),
+  importance = as.numeric(forest_engine$variable.importance)
+) |>
+  dplyr::arrange(dplyr::desc(importance))
+
+# Display the 15 most important predictors
+importance |>
+  dplyr::slice_head(n = 15) |>
+  ggplot2::ggplot(
+    ggplot2::aes(
+      x = importance,
+      y = forcats::fct_reorder(predictor, importance)
+    )
+  ) +
+  ggplot2::geom_col(fill = "#4F2683") +
+  ggplot2::labs(
+    title = "Random Forest Permutation Importance",
+    x = "Permutation importance",
+    y = NULL
+  )
+```
+
+```{r}
+#| label: top-predictors
+
+top_three <- importance |>
+  slice_head(n = 3)
+
+top_three |>
+  gt() |>
+  fmt_number(
+    columns = importance,
+    decimals = 4
+  ) |>
+  cols_label(
+    predictor = "Predictor",
+    importance = "Permutation importance"
+  )
+```
+
+The three predictors with the highest permutation importance scores are reported in the table. Higher importance scores indicate that randomly shuffling a predictor produces a greater increase in prediction error, suggesting that the fitted Random Forest relies more heavily on that predictor. These scores indicate predictive importance and should not be interpreted as causal effects.
+
+## 7. Write up the results
+
+```{r}
+#| label: results-values
+#| include: false
+
+test_winner <- test_summary |>
+  slice_min(rmse, n = 1, with_ties = FALSE)
+
+ols_test <- test_summary |>
+  filter(model == "OLS")
+
+lasso_test <- test_summary |>
+  filter(model == "Lasso")
+
+forest_test <- test_summary |>
+  filter(model == "Random Forest")
+
+cv_winner <- cv_summary |>
+  slice_min(mean, n = 1, with_ties = FALSE)
+
+rmse_difference <- ols_test$rmse - test_winner$rmse
+
+top_three <- importance |>
+  slice_head(n = 3)
+```
+
+We compared three regression models to predict reported violent crime rates across U.S. communities using population and socioeconomic predictors.
+
+The grouped split kept all communities from the same state together. The training set contained 1,487 communities from 30 states, while the test set contained 507 communities from 16 states. No states were shared between the two partitions (0 shared states).
+
+In five-fold grouped cross-validation, **Lasso** achieved the lowest mean RMSE (0.136), compared with OLS (0.140) and Random Forest (0.142). Therefore, Lasso was selected as the best-performing model based on cross-validation.
+
+However, the cross-validation winner did not achieve the lowest error on the held-out test set. **Random Forest** performed best, with a test RMSE of 0.156 and a test MAE of 0.112. The corresponding test RMSE values were 0.158 for Lasso and 0.166 for OLS. Thus, Random Forest outperformed OLS by 0.010 units of the outcome variable in test RMSE.
+
+The three predictors with the highest permutation importance scores in the final Random Forest model were **PctKids2Par (0.0063), PctIlleg (0.0046), and racePctWhite (0.0039)**, in descending order. These predictors contributed most strongly to the predictive performance of the fitted forest, although their importance scores do not establish causal relationships.
+
+The cross-validation results provided a basis for model selection, while the held-out test results provided an independent assessment of predictive performance on communities excluded from model fitting. Because the test set contained communities from states not represented in the training set, the results also reflect the models' ability to generalize to previously unseen states.
+
+```{r}
+#| label: session
+#| code-fold: true
+
+sessionInfo()
+```
+
+# **References**
+
+**UCI Machine Learning Repository.** Communities and Crime [Dataset]. Available at: https://archive.ics.uci.edu/dataset/183/communities%2Band%2Bcrime
+
+Dataset license: CC BY 4.0.
+
+
